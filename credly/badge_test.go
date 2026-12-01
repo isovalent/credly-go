@@ -179,6 +179,60 @@ func TestGetBadges_WithCollections(t *testing.T) {
 	assert.Equal(t, expectedBadges, badges)
 }
 
+func TestGetBadges_FetchesEveryPage(t *testing.T) {
+	mockClient := new(MockHTTPClient)
+	client := &Client{
+		HTTPClient:     mockClient,
+		authToken:      base64.StdEncoding.EncodeToString([]byte("test-token" + "|")),
+		OrganizationId: "organization-123",
+	}
+
+	firstPage := make([]BadgeInfo, 50)
+	for i := range firstPage {
+		firstPage[i].Id = "first-page"
+	}
+	lastBadge := BadgeInfo{Id: "badge-51"}
+
+	pageOneBody, err := json.Marshal(getBadgesResponse{
+		Data: firstPage,
+		Metadata: struct {
+			TotalPages int `json:"total_pages"`
+		}{TotalPages: 2},
+	})
+	assert.NoError(t, err)
+	pageTwoBody, err := json.Marshal(getBadgesResponse{
+		Data: []BadgeInfo{lastBadge},
+		Metadata: struct {
+			TotalPages int `json:"total_pages"`
+		}{TotalPages: 2},
+	})
+	assert.NoError(t, err)
+
+	mockClient.On("Do", mock.MatchedBy(func(req *http.Request) bool {
+		return req.URL.Query().Get("page") == "1" &&
+			req.URL.Query().Get("per") == "50" &&
+			req.URL.Query().Get("filter") == "recipient_email_all::test@example.com|badge_templates[reporting_tags]::Isovalent Labs"
+	})).Return(&http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(bytes.NewReader(pageOneBody)),
+	}, nil).Once()
+	mockClient.On("Do", mock.MatchedBy(func(req *http.Request) bool {
+		return req.URL.Query().Get("page") == "2" &&
+			req.URL.Query().Get("per") == "50" &&
+			req.URL.Query().Get("filter") == "recipient_email_all::test@example.com|badge_templates[reporting_tags]::Isovalent Labs"
+	})).Return(&http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(bytes.NewReader(pageTwoBody)),
+	}, nil).Once()
+
+	badges, err := client.GetBadges("test@example.com", []string{"Isovalent Labs"})
+
+	assert.NoError(t, err)
+	assert.Len(t, badges, 51)
+	assert.Equal(t, lastBadge.Id, badges[len(badges)-1].Id)
+	mockClient.AssertExpectations(t)
+}
+
 func TestGetBadge(t *testing.T) {
 	mockClient := new(MockHTTPClient)
 	client := &Client{
