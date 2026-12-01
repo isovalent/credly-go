@@ -32,7 +32,10 @@ type issueBadgeResponse struct {
 
 // getBadgesResponse represents the response structure when fetching multiple badges.
 type getBadgesResponse struct {
-	Data []BadgeInfo `json:"data"`
+	Data     []BadgeInfo `json:"data"`
+	Metadata struct {
+		TotalPages int `json:"total_pages"`
+	} `json:"metadata"`
 }
 
 // BadgeInfo represents the details of an issued badge.
@@ -120,35 +123,67 @@ func (c *Client) IssueBadge(templateId, email, firstName, lastName string) (i Ba
 // collections: A list of collection tags to filter badges.
 // Returns: A slice of BadgeInfo representing the retrieved badges, or an error if the operation fails.
 func (c *Client) GetBadges(email string, collections []string) (b []BadgeInfo, err error) {
-	qUrl := fmt.Sprintf("https://api.credly.com/v1/organizations/%s/badges", c.OrganizationId)
-	qUrl = fmt.Sprintf("%s?filter=recipient_email_all::%s", qUrl, url.QueryEscape(email))
+	const perPage = 50
+	const maxPages = 100
 
+	filter := fmt.Sprintf("recipient_email_all::%s", email)
 	if len(collections) > 0 {
-		colFilter := fmt.Sprintf("|badge_templates[reporting_tags]::%s", strings.Join(collections, ","))
-		qUrl = fmt.Sprintf("%s%s", qUrl, url.QueryEscape(colFilter))
+		filter += fmt.Sprintf("|badge_templates[reporting_tags]::%s", strings.Join(collections, ","))
 	}
 
-	req, err := http.NewRequest("GET", qUrl, nil)
-	if err != nil {
-		return b, err
+	b = make([]BadgeInfo, 0, perPage)
+	for page := 1; page <= maxPages; page++ {
+		endpoint := url.URL{
+			Scheme: "https",
+			Host:   "api.credly.com",
+			Path:   "/v1/organizations/" + url.PathEscape(c.OrganizationId) + "/badges",
+		}
+		query := endpoint.Query()
+		query.Set("filter", filter)
+		query.Set("page", fmt.Sprintf("%d", page))
+		query.Set("per", fmt.Sprintf("%d", perPage))
+		endpoint.RawQuery = query.Encode()
+
+		req, err := http.NewRequest(http.MethodGet, endpoint.String(), nil)
+		if err != nil {
+			return nil, err
+		}
+
+		resp, err := c.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp == nil || resp.Body == nil {
+			return nil, fmt.Errorf("[credly.GetBadges] API returned an empty response on page %d", page)
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			statusCode := resp.StatusCode
+			resp.Body.Close()
+			return nil, fmt.Errorf("[credly.GetBadges] API request failed with status code: %d", statusCode)
+		}
+
+		var badgesResp getBadgesResponse
+		decodeErr := json.NewDecoder(resp.Body).Decode(&badgesResp)
+		closeErr := resp.Body.Close()
+		if decodeErr != nil {
+			return nil, fmt.Errorf("[credly.GetBadges] Failed to parse JSON data: %w", decodeErr)
+		}
+		if closeErr != nil {
+			return nil, fmt.Errorf("[credly.GetBadges] Failed to close response body: %w", closeErr)
+		}
+
+		b = append(b, badgesResp.Data...)
+		if badgesResp.Metadata.TotalPages > 0 {
+			if page >= badgesResp.Metadata.TotalPages {
+				return b, nil
+			}
+		} else if len(badgesResp.Data) < perPage {
+			return b, nil
+		}
 	}
 
-	resp, err := c.Do(req)
-	if err != nil {
-		return b, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return b, fmt.Errorf("[credly.GetBadges] API request failed with status code: %d", resp.StatusCode)
-	}
-
-	var badgesResp getBadgesResponse
-	if err := json.NewDecoder(resp.Body).Decode(&badgesResp); err != nil {
-		return b, fmt.Errorf("[credly.GetBadges] Failed to parse JSON data: %v", err)
-	}
-
-	return badgesResp.Data, nil
+	return nil, fmt.Errorf("[credly.GetBadges] result exceeds %d pages", maxPages)
 }
 
 // GetBadge retrieves a specific badge for a given email and badge ID.
